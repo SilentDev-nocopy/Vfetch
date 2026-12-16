@@ -4,8 +4,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE="$SCRIPT_DIR/vfetch"
+COMPLETION_SOURCE="$SCRIPT_DIR/completions/vfetch.bash"
 BIN_DIR="${VFETCH_BIN_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}"
 LINK="$BIN_DIR/vfetch"
+COMPLETION_DIR="${VFETCH_COMPLETION_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions}"
+COMPLETION_LINK="$COMPLETION_DIR/vfetch"
 VENV_DIR="$SCRIPT_DIR/.venv"
 REQUIREMENTS="$SCRIPT_DIR/requirements.txt"
 
@@ -13,16 +16,19 @@ usage() {
   cat <<EOF
 Usage: $0 [--force] [--no-deps]
 
-Installs vfetch as a symlink: $LINK -> $SOURCE
+Installs:
+  - vfetch launcher symlink: $LINK -> $SOURCE
+  - bash completion symlink: $COMPLETION_LINK -> $COMPLETION_SOURCE
 
 Options:
-  --force     Replace existing $LINK if it points elsewhere
+  --force     Replace existing symlinks if they point elsewhere
   --no-deps   Skip Python venv/dependency installation
   -h, --help  Show this help
 
 Environment:
-  VFETCH_BIN_DIR   Override install directory (default: ~/.local/bin)
-  VFETCH_PYTHON    Python executable to use for dependency install
+  VFETCH_BIN_DIR         Override install directory (default: ~/.local/bin)
+  VFETCH_COMPLETION_DIR  Override bash completion directory
+  VFETCH_PYTHON          Python executable to use for dependency install
 EOF
 }
 
@@ -90,6 +96,28 @@ if [[ -e "$LINK" || -L "$LINK" ]]; then
 else
   ln -s "$SOURCE" "$LINK"
   echo "Done: $LINK -> $SOURCE"
+fi
+
+if [[ -f "$COMPLETION_SOURCE" ]]; then
+  mkdir -p "$COMPLETION_DIR"
+  if [[ -e "$COMPLETION_LINK" || -L "$COMPLETION_LINK" ]]; then
+    current_completion="$(readlink -f "$COMPLETION_LINK" 2>/dev/null || true)"
+    if [[ "$current_completion" == "$COMPLETION_SOURCE" ]]; then
+      echo "Bash completion is already installed: $COMPLETION_LINK"
+    else
+      if [[ "$FORCE" -ne 1 ]]; then
+        echo "Warning: $COMPLETION_LINK already exists; not replacing it. Use --force to replace." >&2
+      else
+        rm -f "$COMPLETION_LINK"
+        ln -s "$COMPLETION_SOURCE" "$COMPLETION_LINK"
+        echo "Bash completion replaced: $COMPLETION_LINK -> $COMPLETION_SOURCE"
+      fi
+    fi
+  else
+    ln -s "$COMPLETION_SOURCE" "$COMPLETION_LINK"
+    echo "Bash completion installed: $COMPLETION_LINK -> $COMPLETION_SOURCE"
+  fi
+  echo "Open a new terminal, or run: source \"$COMPLETION_SOURCE\""
 fi
 
 echo "You can now run: vfetch --help"

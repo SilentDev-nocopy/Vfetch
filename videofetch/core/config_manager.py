@@ -56,7 +56,9 @@ class AppConfig:
 
     @property
     def download_dir(self) -> Path:
-        return Path(str(self.settings.get("download_dir", DEFAULT_SETTINGS["download_dir"]))).expanduser()
+        path = Path(str(self.settings.get("download_dir", DEFAULT_SETTINGS["download_dir"]))).expanduser()
+        # Keep relative paths (like ".") relative to the current working directory.
+        return path
 
     @property
     def is_configured(self) -> bool:
@@ -113,6 +115,10 @@ class ConfigManager:
         if isinstance(settings, dict):
             merged = dict(DEFAULT_SETTINGS)
             merged.update({k: v for k, v in settings.items() if k in DEFAULT_SETTINGS})
+            # Migrate old hardcoded default to CWD-based default.
+            old_default = str(Path.home() / "Videos" / "VideoFetch")
+            if str(merged.get("download_dir", "")) == old_default:
+                merged["download_dir"] = "."
             config.settings = merged
         if isinstance(auth, dict):
             config.auth.update({k: v for k, v in auth.items() if k in config.auth})
@@ -121,8 +127,8 @@ class ConfigManager:
     def save(self, config: AppConfig) -> None:
         self.ensure_dirs()
         data = config.to_dict()
-        # Normalize path-like values.
-        data["settings"]["download_dir"] = str(config.download_dir)
+        # Preserve the configured path as-is (e.g. "." for current working directory).
+        data["settings"]["download_dir"] = str(config.settings.get("download_dir", DEFAULT_SETTINGS["download_dir"]))
         if data["auth"].get("cookies_path"):
             data["auth"]["cookies_path"] = str(Path(str(data["auth"]["cookies_path"])).expanduser())
         text = _dumps_toml(data)

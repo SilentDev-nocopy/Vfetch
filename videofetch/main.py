@@ -3,17 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 from pathlib import Path
-from typing import Any
 
-from videofetch.config.settings import (
-    APP_NAME,
-    APP_VERSION,
-    BROWSER_DISPLAY_NAMES,
-    COOKIES_FILE,
-    DEFAULT_SETTINGS,
-)
+from videofetch.config.settings import APP_NAME, APP_VERSION, BROWSER_DISPLAY_NAMES, COOKIES_FILE
 from videofetch.core.authentication import get_auth_status
 from videofetch.core.browser_detection import detect_installed_browsers
 from videofetch.core.config_manager import AppConfig, ConfigManager
@@ -22,8 +16,24 @@ from videofetch.core.downloader import DownloadProgress, download_video
 from videofetch.core.history import HistoryEntry, HistoryManager
 
 
+class CLIError(Exception):
+    """Safe user-facing error."""
+
+
 def _eprint(*args: object) -> None:
     print(*args, file=sys.stderr)
+
+
+def _ok(msg: str) -> None:
+    print(msg)
+
+
+def _warn(msg: str) -> None:
+    _eprint(f"Warning: {msg}")
+
+
+def _err(msg: str) -> None:
+    _eprint(f"Error: {msg}")
 
 
 def _format_bytes(num: float | int | None) -> str:
@@ -65,13 +75,11 @@ def _print_progress(progress: DownloadProgress) -> None:
             f"\r[{progress.percent:5.1f}%] {downloaded}/{total} "
             f"@ {_format_speed(progress.speed)} ETA {_format_eta(progress.eta)}"
         )
-        # Pad to clear previous longer line.
         sys.stderr.write(line.ljust(100))
         sys.stderr.flush()
     elif progress.status == "starting":
         _eprint(progress.message or "Starting...")
     elif progress.status == "postprocessing":
-        # End the progress line before printing postprocess messages.
         if progress.message:
             sys.stderr.write("\r" + (" " * 100) + "\r")
             _eprint(progress.message)
@@ -80,52 +88,231 @@ def _print_progress(progress: DownloadProgress) -> None:
         _eprint(progress.message or "Download complete.")
 
 
+def _yt_dlp_version() -> str:
+    try:
+        import yt_dlp  # type: ignore
+
+        return str(getattr(yt_dlp.version, "__version__", "unknown"))
+    except Exception:
+        return "not installed"
+
+
+def _apply_download_overrides(cfg: AppConfig, args: argparse.Namespace) -> AppConfig:
+    # Work on the same object (loaded fresh per command) but make overrides explicit.
+    if getattr(args, "output_dir", None):
+        cfg.settings["download_dir"] = str(Path(args.output_dir).expanduser())
+    if getattr(args, "format", None):
+        cfg.settings["preferred_format"] = args.format
+    if getattr(args, "resolution", None):
+        cfg.settings["max_resolution"] = args.resolution
+    if getattr(args, "subs", False):
+        cfg.settings["embed_subtitles"] = True
+    if getattr(args, "thumbnail", False):
+        cfg.settings["embed_thumbnail"] = True
+    if getattr(args, "playlist", None) is True:
+        cfg.settings["download_playlist"] = True
+    if getattr(args, "no_playlist", None) is True:
+        cfg.settings["download_playlist"] = False
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
 def cmd_download(args: argparse.Namespace) -> int:
     cfg_mgr = ConfigManager()
-    cfg = cfg_mgr.load()
+    cfg = _apply_download_overrides(cfg_mgr.load(), args)
     cfg_mgr.ensure_download_dir(cfg)
     hm = HistoryManager()
 
-
-    _eprint(f"{APP_NAME} v{APP_VERSION}")
     status = get_auth_status(cfg)
+    _eprint(f"{APP_NAME} v{APP_VERSION}")
     _eprint(f"Auth: {status.summary}")
+    _eprint(f"Save to: {cfg.download_dir.resolve()}")
     if not status.configured:
-        _eprint("Warning: No authentication configured. Some videos may require cookies.")
-        _eprint("Run `videofetch auth setup-browser` or `videofetch auth import-cookies <file>`.")
+        _warn("No authentication configured. Some videos may require cookies.")
+        _eprint("Tip: run `vfetch setup` to configure cookies once.")
 
-    url = args.url
+    url = (args.url or "").strip()
     if not url:
-        _eprint("Error: URL is required.")
-        return 2
+        raise CLIError("URL is required. Example: vfetch \"https://www.youtube.com/watch?v=...\"")
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise CLIError("URL must start with http:// or https://")
 
     result = download_video(url, cfg, progress_callback=_print_progress)
 
-    entry = HistoryEntry.create(
-        title=result.title or "Unknown",
-        url=result.url,
-        download_path=result.file_path or str(cfg.download_dir),
-        file_size=result.file_size,
-        status="success" if result.success else "failed",
-        error=result.error or "",
+    hm.add_entry(
+        HistoryEntry.create(
+            title=result.title or "Unknown",
+            url=result.url,
+            download_path=result.file_path or str(cfg.download_dir),
+            file_size=result.file_size,
+            status="success" if result.success else "failed",
+            error=result.error or "",
+        )
     )
-    hm.add_entry(entry)
 
     if result.success:
-        print(f"Title: {result.title}")
-        print(f"Saved to: {result.file_path}")
+        _ok(f"Title: {result.title}")
+        _ok(f"Saved to: {result.file_path}")
         if result.file_size:
-            print(f"Size: {_format_bytes(result.file_size)}")
+            _ok(f"Size: {_format_bytes(result.file_size)}")
         return 0
 
-    _eprint(f"Error: {result.error}")
+    _err(result.error)
     if result.auth_related:
-        _eprint("Hint: This may be caused by expired/missing cookies or YouTube anti-bot checks.")
-        _eprint("  - Update yt-dlp:            ./.venv/bin/pip install -U yt-dlp   (or: pip install -U yt-dlp)")
-        _eprint("  - Configure browser cookies: vfetch auth setup-browser --browser brave --profile Default")
-        _eprint("  - Or import cookies.txt:    vfetch auth import-cookies /path/to/cookies.txt")
-        _eprint("  - See help:                 vfetch help-cookies")
+        _eprint("")
+        _eprint("What to try:")
+        _eprint("  1. Update yt-dlp:        ./.venv/bin/pip install -U yt-dlp   (or: pip install -U yt-dlp)")
+        _eprint("  2. Configure cookies:    vfetch setup")
+        _eprint("  3. Manual cookie import: vfetch auth import /path/to/cookies.txt")
+        _eprint("  4. Cookie help:          vfetch help cookies")
     return 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = ConfigManager().load()
+    auth = get_auth_status(cfg)
+    ffmpeg = shutil.which("ffmpeg") or shutil.which("ffmpeg4")
+    ytdlp = _yt_dlp_version()
+
+    print(f"{APP_NAME} v{APP_VERSION}")
+    print(f"yt-dlp: {ytdlp}")
+    print(f"ffmpeg: {ffmpeg or 'not found'}")
+    print(f"Auth: {auth.summary}")
+    print(f"  {auth.detail}")
+    print(f"Download dir: {cfg.download_dir.resolve()} (setting: {cfg.settings.get('download_dir', '.')})")
+    print(f"Format: {cfg.settings.get('preferred_format', 'mp4')}")
+    print(f"Max resolution: {cfg.settings.get('max_resolution', 'best')}")
+    print(f"Config: {ConfigManager().config_file}")
+    return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Interactive/simple auth setup."""
+    cfg_mgr = ConfigManager()
+    cfg = cfg_mgr.load()
+
+    # Non-interactive path.
+    if getattr(args, "browser", None):
+        return _save_browser_auth(cfg_mgr, cfg, args.browser, getattr(args, "profile", None) or "Default")
+    if getattr(args, "cookies_file", None):
+        return _import_cookies_file(cfg_mgr, cfg, args.cookies_file)
+
+    browsers = detect_installed_browsers()
+    _ok(f"{APP_NAME} setup")
+    _ok("Configure cookies/authentication (needed for some YouTube/site videos).")
+    _ok("")
+    _ok("  1. Use browser cookies (recommended)")
+    _ok("     - Uses cookies from your browser profile via yt-dlp (no manual export).")
+    _ok("     - Be logged into the site in that browser/profile.")
+    _ok("     - If you get a browser DB lock error, close the browser and retry.")
+    _ok("")
+    _ok("  2. Import cookies.txt file")
+    _ok("     - Install the browser extension: \"Get cookies.txt LOCALLY\".")
+    _ok("     - Log into the site, then export cookies in Netscape cookies.txt format.")
+    _ok("     - Give the exported file path here; VideoFetch copies it securely.")
+    _ok("")
+    _ok("  3. Skip (no authentication)")
+    _ok("")
+    _ok("Security: cookies can grant account access. Never share cookies.txt.")
+    _ok("More help: vfetch help cookies")
+    _ok("")
+
+    choice = input("Select [1-3, Enter=1]: ").strip() or "1"
+    if choice == "3":
+        cfg.auth = {"method": "none", "browser": "", "profile": "", "cookies_path": ""}
+        cfg_mgr.save(cfg)
+        CookieManager().remove_cookies_file()
+        _ok("Authentication skipped. You can run `vfetch setup` later.")
+        return 0
+
+    if choice == "2":
+        _ok("")
+        _ok("Cookie file import guide:")
+        _ok("  1) Open the site in your browser and make sure you're logged in.")
+        _ok("  2) Use \"Get cookies.txt LOCALLY\" to export as Netscape cookies.txt.")
+        _ok("  3) Enter the file path below (example: ~/Downloads/cookies.txt).")
+        path = input("Path to cookies.txt: ").strip()
+        if not path:
+            raise CLIError("No file path provided.")
+        return _import_cookies_file(cfg_mgr, cfg, path)
+
+    if choice != "1":
+        raise CLIError("Invalid choice. Use 1, 2, or 3.")
+
+    if not browsers:
+        _warn("No supported browsers detected.")
+        _eprint("Manual option: export cookies as Netscape cookies.txt and run:")
+        _eprint("  vfetch auth import /path/to/cookies.txt")
+        _eprint("Help: vfetch help cookies")
+        return 1
+
+    _ok("")
+    _ok("Detected browsers (pick the one/profile where you're logged in):")
+    for i, b in enumerate(browsers, start=1):
+        profiles = ", ".join(b.profiles) if b.profiles else "Default"
+        _ok(f"  {i}. {b.name} ({b.key})  profiles: {profiles}")
+    _ok("")
+
+    pick = input("Select browser number or name [1]: ").strip() or "1"
+    selected = None
+    if pick.isdigit():
+        idx = int(pick)
+        if 1 <= idx <= len(browsers):
+            selected = browsers[idx - 1]
+    if selected is None:
+        key = pick.lower()
+        for b in browsers:
+            if b.key == key or b.name.lower() == key:
+                selected = b
+                break
+    if selected is None:
+        # Allow manual browser key even if not detected.
+        _warn(f"Browser '{pick}' was not in the detected list. Saving it anyway.")
+        return _save_browser_auth(cfg_mgr, cfg, pick, "Default")
+
+    default_profile = "Default"
+    if "Default" in selected.profiles:
+        default_profile = "Default"
+    elif selected.profiles:
+        default_profile = selected.profiles[0]
+
+    profile_prompt = f"Profile [{default_profile}] (common: Default / Profile 1): "
+    profile = input(profile_prompt).strip() or default_profile
+    return _save_browser_auth(cfg_mgr, cfg, selected.key, profile)
+
+
+def _save_browser_auth(cfg_mgr: ConfigManager, cfg: AppConfig, browser: str, profile: str) -> int:
+    browser = browser.strip().lower()
+    profile = (profile or "Default").strip() or "Default"
+    if not browser:
+        raise CLIError("Browser name is required. Example: vfetch auth browser brave Default")
+
+    available = {b.key for b in detect_installed_browsers()}
+    if available and browser not in available:
+        _warn(f"'{browser}' was not detected as installed. Saving anyway.")
+
+    cfg.auth = {"method": "browser", "browser": browser, "profile": profile, "cookies_path": ""}
+    CookieManager().remove_cookies_file()
+    cfg_mgr.save(cfg)
+    _ok(f"Saved browser authentication: {BROWSER_DISPLAY_NAMES.get(browser, browser)} ({profile})")
+    _ok("This will be reused for future downloads.")
+    return 0
+
+
+def _import_cookies_file(cfg_mgr: ConfigManager, cfg: AppConfig, file_path: str) -> int:
+    source = Path(file_path).expanduser()
+    ok, msg = CookieManager().import_cookie_file(source)
+    if not ok:
+        raise CLIError(msg)
+    cfg.auth = {"method": "file", "browser": "", "profile": "", "cookies_path": str(COOKIES_FILE)}
+    cfg_mgr.save(cfg)
+    _ok(msg)
+    _ok(f"Stored at: {COOKIES_FILE}")
+    return 0
 
 
 def cmd_auth_show(args: argparse.Namespace) -> int:
@@ -147,6 +334,7 @@ def cmd_auth_browsers(args: argparse.Namespace) -> int:
     browsers = detect_installed_browsers()
     if not browsers:
         print("No supported browsers detected.")
+        print("Tip: import cookies.txt instead: vfetch auth import /path/to/cookies.txt")
         return 0
     for b in browsers:
         profiles = ", ".join(b.profiles) if b.profiles else "(no profiles detected)"
@@ -154,49 +342,23 @@ def cmd_auth_browsers(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_auth_setup_browser(args: argparse.Namespace) -> int:
+def cmd_auth_browser(args: argparse.Namespace) -> int:
     cfg_mgr = ConfigManager()
     cfg = cfg_mgr.load()
-    browser = (args.browser or "").strip().lower()
-    profile = (args.profile or "Default").strip()
-
-    available = {b.key for b in detect_installed_browsers()}
-    if not browser:
-        _eprint("Error: --browser is required (e.g. brave, firefox, chrome).")
-        _eprint("Use `videofetch auth browsers` to list detected browsers.")
-        return 2
-    if available and browser not in available:
-        _eprint(f"Warning: '{browser}' was not detected as installed. Saving anyway.")
-
-    cfg.auth = {"method": "browser", "browser": browser, "profile": profile, "cookies_path": ""}
-    CookieManager().remove_cookies_file()
-    cfg_mgr.save(cfg)
-    print(f"Saved browser authentication: {BROWSER_DISPLAY_NAMES.get(browser, browser)} ({profile})")
-    print("VideoFetch will reuse this for future downloads.")
-    return 0
+    return _save_browser_auth(cfg_mgr, cfg, args.browser, args.profile or "Default")
 
 
-def cmd_auth_import_cookies(args: argparse.Namespace) -> int:
+def cmd_auth_import(args: argparse.Namespace) -> int:
     cfg_mgr = ConfigManager()
     cfg = cfg_mgr.load()
-    source = Path(args.file).expanduser()
-    cm = CookieManager()
-    ok, msg = cm.import_cookie_file(source)
-    if not ok:
-        _eprint(f"Error: {msg}")
-        return 1
-    cfg.auth = {"method": "file", "browser": "", "profile": "", "cookies_path": str(COOKIES_FILE)}
-    cfg_mgr.save(cfg)
-    print(msg)
-    print(f"Stored at: {COOKIES_FILE}")
-    return 0
+    return _import_cookies_file(cfg_mgr, cfg, args.file)
 
 
 def cmd_auth_clear(args: argparse.Namespace) -> int:
     cfg_mgr = ConfigManager()
     cfg = cfg_mgr.load()
     cfg_mgr.reset_auth(cfg)
-    print("Authentication cleared.")
+    _ok("Authentication cleared.")
     return 0
 
 
@@ -213,6 +375,15 @@ def cmd_config_show(args: argparse.Namespace) -> int:
     print(f"profile = {cfg.auth.get('profile','')}")
     print(f"cookies_path = {cfg.auth.get('cookies_path','')}")
     print(f"status = {status.summary}")
+    return 0
+
+
+def cmd_config_path(args: argparse.Namespace) -> int:
+    mgr = ConfigManager()
+    print(f"config_dir = {mgr.config_dir}")
+    print(f"config_file = {mgr.config_file}")
+    print(f"cookies_file = {COOKIES_FILE}")
+    print(f"history_file = {HistoryManager().history_file}")
     return 0
 
 
@@ -241,12 +412,11 @@ def cmd_config_set(args: argparse.Namespace) -> int:
         changed = True
 
     if not changed:
-        _eprint("No settings changed. Use --help to see options.")
-        return 2
+        raise CLIError("No settings changed. Use `vfetch config set --help` to see options.")
 
     cfg_mgr.save(cfg)
     cfg_mgr.ensure_download_dir(cfg)
-    print("Settings saved.")
+    _ok("Settings saved.")
     return 0
 
 
@@ -254,7 +424,7 @@ def cmd_history(args: argparse.Namespace) -> int:
     hm = HistoryManager()
     if args.clear:
         hm.clear()
-        print("History cleared.")
+        _ok("History cleared.")
         return 0
     entries = hm.load()
     if args.limit:
@@ -273,7 +443,7 @@ def cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_help_cookies(args: argparse.Namespace) -> int:
+def cmd_cookies_help(args: argparse.Namespace) -> int:
     print(
         f"""
 {APP_NAME} - Cookie Help
@@ -281,13 +451,16 @@ def cmd_help_cookies(args: argparse.Namespace) -> int:
 Some videos require authentication (age-restricted, members-only, bot checks).
 {APP_NAME} can reuse your browser cookies so you only configure this once.
 
-RECOMMENDED: Browser cookie extraction (no manual export)
+EASIEST WAY
+  vfetch setup
+
+MANUAL: Browser cookie extraction (recommended)
   1. List detected browsers:
-       videofetch auth browsers
+       vfetch auth browsers
   2. Save your browser/profile:
-       videofetch auth setup-browser --browser brave --profile Default
+       vfetch auth browser brave Default
   3. Download as usual:
-       videofetch download "https://..."
+       vfetch "https://..."
 
 This uses yt-dlp's built-in cookies-from-browser mechanism. No custom cookie decryption.
 
@@ -296,35 +469,76 @@ MANUAL: Import cookies.txt (Netscape format)
   2. Log into the target site in your browser.
   3. Export cookies in Netscape cookies.txt format.
   4. Import the file:
-       videofetch auth import-cookies /path/to/cookies.txt
+       vfetch auth import /path/to/cookies.txt
 
-Browser notes:
-  - Brave/Chrome/Chromium/Vivaldi/Edge: profiles are usually Default, Profile 1, etc.
-  - Firefox: profile names may differ; if auto extraction fails, use cookies.txt import.
+Tips
+  - Brave/Chrome/Chromium/Vivaldi/Edge profiles are usually Default, Profile 1, etc.
+  - Firefox profile names can differ; if auto extraction fails, use cookies.txt import.
   - If extraction fails due to locked DB, close the browser and retry.
+  - If auth fails after working before, cookies may have expired. Re-login and rerun setup.
 
-Security warning:
+Security warning
   Cookies may grant access to your authenticated accounts.
   Never share your cookies.txt file or upload it to third-party services.
   {APP_NAME} stores imported cookies locally in ~/.config/videofetch/ with restrictive permissions.
-
-If auth fails after working before, cookies may have expired. Refresh login in the browser
-or export a fresh cookies.txt file, then retry.
 """.strip()
     )
     return 0
 
 
+def _add_download_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("-o", "--output-dir", help="Download directory for this command")
+    parser.add_argument("-f", "--format", choices=["mp4", "webm", "best"], help="Preferred format")
+    parser.add_argument("-r", "--resolution", choices=["best", "2160", "1440", "1080", "720", "480", "360"], help="Max resolution")
+    parser.add_argument("--subs", action="store_true", help="Embed subtitles when available")
+    parser.add_argument("--thumbnail", action="store_true", help="Embed thumbnail (requires ffmpeg)")
+    parser.add_argument("--playlist", action="store_true", help="Allow playlist download for playlist URLs")
+    parser.add_argument("--no-playlist", action="store_true", help="Force single-video download")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="videofetch", description=f"{APP_NAME} - CLI video downloader (yt-dlp)")
+    parser = argparse.ArgumentParser(
+        prog="vfetch",
+        description=f"{APP_NAME} - simple CLI video downloader (yt-dlp)",
+        epilog=(
+            "Examples:\n"
+            "  vfetch \"https://www.youtube.com/watch?v=...\"\n"
+            "  vfetch setup\n"
+            "  vfetch auth browser brave Default\n"
+            "  vfetch config set --download-dir ~/Videos/VideoFetch\n"
+            "  vfetch history\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--version", action="store_true", help="Show version and exit")
     sub = parser.add_subparsers(dest="command")
 
-    # download
-    p_dl = sub.add_parser("download", help="Download a video URL")
+    # download (explicit)
+    p_dl = sub.add_parser("download", help="Download a video URL", aliases=["dl"])
     p_dl.add_argument("url", help="Video URL")
-    p_dl.add_argument("--allow-no-auth", action="store_true", help=argparse.SUPPRESS)
+    _add_download_options(p_dl)
     p_dl.set_defaults(func=cmd_download)
+
+    # setup (easy auth wizard)
+    p_setup = sub.add_parser(
+        "setup",
+        help="Configure authentication (interactive)",
+        description=(
+            "Configure cookie authentication for downloads.\n\n"
+            "Recommended: use browser cookies (yt-dlp cookiesfrombrowser).\n"
+            "Alternative: import a Netscape cookies.txt exported by a browser extension\n"
+            "such as 'Get cookies.txt LOCALLY'."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_setup.add_argument("--browser", help="Browser key (brave, firefox, chrome, chromium, vivaldi, edge)")
+    p_setup.add_argument("--profile", default="Default", help="Browser profile (default: Default)")
+    p_setup.add_argument("--cookies-file", help="Import a Netscape cookies.txt file instead of browser mode")
+    p_setup.set_defaults(func=cmd_setup)
+
+    # status
+    p_status = sub.add_parser("status", help="Show current status/config summary")
+    p_status.set_defaults(func=cmd_status)
 
     # auth
     p_auth = sub.add_parser("auth", help="Manage authentication/cookies")
@@ -333,17 +547,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth_show = auth_sub.add_parser("show", help="Show current auth status")
     p_auth_show.set_defaults(func=cmd_auth_show)
 
-    p_auth_browsers = auth_sub.add_parser("browsers", help="List detected browsers and profiles")
+    p_auth_browsers = auth_sub.add_parser("browsers", help="List detected browsers and profiles", aliases=["list"])
     p_auth_browsers.set_defaults(func=cmd_auth_browsers)
 
-    p_auth_setup = auth_sub.add_parser("setup-browser", help="Use browser cookies via yt-dlp")
-    p_auth_setup.add_argument("--browser", required=True, help="Browser key (brave, firefox, chrome, chromium, vivaldi, edge)")
-    p_auth_setup.add_argument("--profile", default="Default", help="Browser profile (default: Default)")
-    p_auth_setup.set_defaults(func=cmd_auth_setup_browser)
+    p_auth_browser = auth_sub.add_parser("browser", help="Use browser cookies via yt-dlp", aliases=["use", "use-browser", "setup-browser"])
+    p_auth_browser.add_argument("browser", help="Browser key (brave, firefox, chrome, chromium, vivaldi, edge)")
+    p_auth_browser.add_argument("profile", nargs="?", default="Default", help="Browser profile (default: Default)")
+    p_auth_browser.set_defaults(func=cmd_auth_browser)
 
-    p_auth_import = auth_sub.add_parser("import-cookies", help="Import a Netscape cookies.txt file")
+    p_auth_import = auth_sub.add_parser("import", help="Import a Netscape cookies.txt file", aliases=["import-cookies"])
     p_auth_import.add_argument("file", help="Path to cookies.txt")
-    p_auth_import.set_defaults(func=cmd_auth_import_cookies)
+    p_auth_import.set_defaults(func=cmd_auth_import)
 
     p_auth_clear = auth_sub.add_parser("clear", help="Clear saved authentication")
     p_auth_clear.set_defaults(func=cmd_auth_clear)
@@ -354,6 +568,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cfg_show = cfg_sub.add_parser("show", help="Show current config")
     p_cfg_show.set_defaults(func=cmd_config_show)
+
+    p_cfg_path = cfg_sub.add_parser("path", help="Show config/history file paths")
+    p_cfg_path.set_defaults(func=cmd_config_path)
 
     p_cfg_set = cfg_sub.add_parser("set", help="Update settings")
     p_cfg_set.add_argument("--download-dir", help="Default download directory")
@@ -369,44 +586,64 @@ def build_parser() -> argparse.ArgumentParser:
 
     # history
     p_hist = sub.add_parser("history", help="Show download history")
-    p_hist.add_argument("--limit", type=int, default=20, help="Number of entries to show (default: 20)")
+    p_hist.add_argument("-n", "--limit", type=int, default=20, help="Number of entries to show (default: 20)")
     p_hist.add_argument("--clear", action="store_true", help="Clear history")
     p_hist.set_defaults(func=cmd_history)
 
-    # help-cookies
-    p_help = sub.add_parser("help-cookies", help="Show cookie setup instructions")
-    p_help.set_defaults(func=cmd_help_cookies)
+    # help topics
+    p_help = sub.add_parser("help", help="Show help (or topic help)")
+    p_help.add_argument("topic", nargs="?", choices=["cookies", "auth"], help="Help topic")
+    p_help.set_defaults(func=lambda args: cmd_cookies_help(args) if args.topic in {"cookies", "auth"} else (parser.print_help() or 0))
 
     return parser
 
 
+def _normalize_argv(argv: list[str]) -> list[str]:
+    out = list(argv)
+    if not out:
+        return out
+
+    known_commands = {"download", "dl", "setup", "status", "auth", "config", "history", "help"}
+
+    # Alias: `vfetch auth use brave Default` -> `vfetch auth browser ...`
+    if len(out) >= 2 and out[0] == "auth" and out[1] in {"use", "set"}:
+        out[1] = "browser"
+
+    # Convenience: `vfetch <url>` => download
+    if out and not out[0].startswith("-") and out[0] not in known_commands:
+        out = ["download", *out]
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    argv_list = list(argv) if argv is not None else sys.argv[1:]
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    argv_list = _normalize_argv(raw)
 
-    # Convenience: `videofetch <url>` as shorthand for download
-    if argv_list and not argv_list[0].startswith("-") and argv_list[0] not in {
-        "download", "auth", "config", "history", "help-cookies", "help"
-    }:
-        argv_list = ["download", argv_list[0]] + argv_list[1:]
+    try:
+        args = parser.parse_args(argv_list)
 
-    args = parser.parse_args(argv_list)
+        if getattr(args, "version", False):
+            print(f"{APP_NAME} {APP_VERSION}")
+            return 0
 
-    if args.version:
-        print(f"{APP_NAME} {APP_VERSION}")
-        return 0
+        func = getattr(args, "func", None)
+        if func is None:
+            # Bare subcommands
+            if getattr(args, "command", None) == "auth":
+                return cmd_auth_show(args)
+            if getattr(args, "command", None) == "config":
+                return cmd_config_show(args)
+            parser.print_help()
+            return 0
 
-    func = getattr(args, "func", None)
-    if func is None:
-        # Handle bare `auth` / `config` without subcommand
-        if getattr(args, "command", None) == "auth":
-            return cmd_auth_show(args)
-        if getattr(args, "command", None) == "config":
-            return cmd_config_show(args)
-        parser.print_help()
-        return 0
-
-    return int(func(args))
+        return int(func(args))
+    except CLIError as exc:
+        _err(str(exc))
+        return 2
+    except (KeyboardInterrupt, EOFError):
+        _err("Cancelled.")
+        return 130
 
 
 if __name__ == "__main__":

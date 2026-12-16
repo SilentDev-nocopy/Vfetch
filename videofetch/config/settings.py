@@ -13,10 +13,11 @@ CONFIG_FILE = CONFIG_DIR / "config.toml"
 COOKIES_FILE = CONFIG_DIR / "cookies.txt"
 HISTORY_FILE = CONFIG_DIR / "history.json"
 
-DEFAULT_DOWNLOAD_DIR = Path.home() / "Videos" / "VideoFetch"
+# Default: current working directory (where vfetch is run)
+DEFAULT_DOWNLOAD_DIR = Path(".")
 
 DEFAULT_SETTINGS: dict[str, object] = {
-    "download_dir": str(DEFAULT_DOWNLOAD_DIR),
+    "download_dir": ".",
     "preferred_format": "mp4",  # mp4, webm, best
     "max_resolution": "best",  # best, 2160, 1440, 1080, 720, 480, 360
     "embed_subtitles": False,
