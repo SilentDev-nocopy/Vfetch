@@ -95,8 +95,13 @@ def humanize_yt_dlp_error(exc: Exception) -> DownloadError:
         return DownloadError("This video is members-only. Use cookies from an account with access.", auth_related=True, original=raw)
     if "geo restricted" in low or "not available in your country" in low:
         return DownloadError("This video is restricted in your region.", original=raw)
-    if "requested format is not available" in low:
-        return DownloadError("The requested format/resolution is not available for this video.", original=raw)
+    if "requested format is not available" in low or "only images are available" in low or "no video formats found" in low:
+        return DownloadError(
+            "No downloadable video format was found. This can happen when YouTube requires a JS challenge (EJS). "
+            "VideoFetch now retries automatically, but if it persists update yt-dlp and make sure Node.js is installed "
+            "(then retry).",
+            original=raw,
+        )
     if "ffmpeg" in low or "ffprobe" in low or "merger" in low and "not found" in low:
         return DownloadError("FFmpeg is required for this download/merge but was not found. Install ffmpeg and try again.", original=raw)
     if "no space left on device" in low:
@@ -157,22 +162,54 @@ def _format_selector(config: AppConfig) -> str:
     if pref == "best":
         return f"bestvideo{height_filter}+bestaudio/best{height_filter}/best"
 
-    # mp4 default
+    # mp4 default (prefer mp4/m4a, then fall back to any best merge/any best).
     return (
         f"bestvideo{height_filter}[ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo{height_filter}[ext=mp4]+bestaudio/"
         f"bestvideo{height_filter}+bestaudio/"
         f"best{height_filter}[ext=mp4]/best{height_filter}/best"
     )
 
 
-def _build_ydl_options(config: AppConfig, progress_hook: ProgressCallback) -> dict[str, Any]:
+def _fallback_format_selectors(config: AppConfig) -> list[str]:
+    """Fallback selectors used when YouTube exposes limited formats (e.g. EJS issues)."""
+    pref = str(config.settings.get("preferred_format", DEFAULT_SETTINGS["preferred_format"]))
+    max_res = str(config.settings.get("max_resolution", DEFAULT_SETTINGS["max_resolution"]))
+    height_filter = f"[height<={max_res}]" if max_res.isdigit() else ""
+    selectors = [
+        _format_selector(config),
+        f"bv*{height_filter}+ba/b{height_filter}",
+        f"bestvideo{height_filter}+bestaudio/best{height_filter}/best",
+        f"bv*+ba/b",
+        "best",
+    ]
+    # Prefer non-mp4-specific options for retries when user asked mp4 but merge/codec blocked.
+    if pref == "mp4":
+        selectors.insert(2, f"bestvideo{height_filter}+bestaudio/best{height_filter}")
+    # Deduplicate while preserving order.
+    seen: set[str] = set()
+    out: list[str] = []
+    for s in selectors:
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _build_ydl_options(
+    config: AppConfig,
+    progress_hook: ProgressCallback,
+    *,
+    format_selector: str | None = None,
+    remote_components: list[str] | None = None,
+) -> dict[str, Any]:
     download_dir = Path(str(config.settings.get("download_dir", DEFAULT_SETTINGS["download_dir"]))).expanduser()
     download_dir.mkdir(parents=True, exist_ok=True)
 
     outtmpl = str(download_dir / "%(title).200s [%(id)s].%(ext)s")
     opts: dict[str, Any] = {
         "outtmpl": {"default": outtmpl},
-        "format": _format_selector(config),
+        "format": format_selector or _format_selector(config),
         "noplaylist": not bool(config.settings.get("download_playlist", False)),
         "progress_hooks": [lambda d: _dispatch_progress_hook(d, progress_hook)],
         "postprocessor_hooks": [lambda d: _dispatch_postprocessor_hook(d, progress_hook)],
@@ -184,8 +221,9 @@ def _build_ydl_options(config: AppConfig, progress_hook: ProgressCallback) -> di
         "overwrites": False,
         "continuedl": True,
         "ignoreerrors": False,
-        "retries": 3,
-        "fragment_retries": 3,
+        "retries": 5,
+        "fragment_retries": 10,
+        "socket_timeout": 30,
         "concurrent_fragment_downloads": int(config.settings.get("concurrent_fragments", 1) or 1),
         "merge_output_format": "mp4" if str(config.settings.get("preferred_format", "mp4")) == "mp4" else None,
         "final_ext": "mp4" if str(config.settings.get("preferred_format", "mp4")) == "mp4" else None,
@@ -218,6 +256,18 @@ def _build_ydl_options(config: AppConfig, progress_hook: ProgressCallback) -> di
 
     # Auth
     opts.update(build_cookie_args(config))
+
+    # YouTube/yt-dlp EJS challenge support (needed on some videos to unlock formats).
+    if remote_components:
+        opts["remote_components"] = list(remote_components)
+    else:
+        # Default: enable both common EJS component sources. yt-dlp will use what it supports.
+        opts["remote_components"] = ["ejs:github", "ejs:npm"]
+
+    # Optional: allow users to pin JS runtimes via env (e.g. VFETCH_JS_RUNTIMES="node:/usr/bin/node")
+    js_runtimes = os.environ.get("VFETCH_JS_RUNTIMES", "").strip()
+    if js_runtimes:
+        opts["js_runtimes"] = [p.strip() for p in js_runtimes.split(",") if p.strip()]
 
     # Remove None values (yt-dlp dislikes some None options)
     return {k: v for k, v in opts.items() if v is not None}
@@ -278,6 +328,76 @@ def check_ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None or shutil.which("ffmpeg4") is not None
 
 
+def _is_format_unavailable_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    needles = [
+        "requested format is not available",
+        "no video formats found",
+        "only images are available",
+        "no formats found",
+        "requested format not available",
+    ]
+    return any(n in msg for n in needles)
+
+
+def _should_retry_with_alt_extractor_args(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    needles = [
+        "requested format is not available",
+        "only images are available",
+        "nsig",
+        "n challenge",
+        "signature",
+        "unable to extract",
+        "player",
+    ]
+    return any(n in msg for n in needles)
+
+
+def _extract_result_from_info(info: dict[str, Any], url: str, config: AppConfig) -> DownloadResult:
+    title = str(info.get("title") or "Video")
+    file_path = ""
+    file_size: int | None = None
+
+    if "requested_downloads" in info and info["requested_downloads"]:
+        rd = info["requested_downloads"][0]
+        file_path = str(rd.get("filepath") or rd.get("filename") or "")
+        file_size = rd.get("filesize") or rd.get("filesize_approx")
+    else:
+        # For playlists, ydl.prepare_filename may not be meaningful; use download dir.
+        if info.get("entries"):
+            entries = [e for e in info.get("entries", []) if e]
+            if entries:
+                first = entries[0]
+                title = str(info.get("title") or first.get("title") or "Playlist")
+                try:
+                    file_path = str(first.get("requested_downloads", [{}])[0].get("filepath") or first.get("filepath") or "")
+                except Exception:
+                    file_path = ""
+                if not file_path:
+                    file_path = str(Path(str(config.settings.get("download_dir"))).expanduser())
+            else:
+                file_path = str(Path(str(config.settings.get("download_dir"))).expanduser())
+        else:
+            file_path = str(info.get("filepath") or info.get("_filename") or "")
+
+    if file_path:
+        p = Path(file_path)
+        if p.exists() and p.is_file():
+            file_size = p.stat().st_size
+        elif p.exists() and p.is_dir():
+            file_size = None
+
+    return DownloadResult(
+        success=True,
+        title=title,
+        url=url,
+        file_path=file_path,
+        file_size=int(file_size) if isinstance(file_size, (int, float)) and file_size else None,
+        info={k: info.get(k) for k in ("id", "webpage_url", "uploader", "duration", "resolution") if k in info},
+    )
+
+
 def download_video(
     url: str,
     config: AppConfig,
@@ -301,87 +421,73 @@ def download_video(
     try:
         import yt_dlp  # type: ignore
     except Exception as e:
-        return DownloadResult(
-            False,
-            "",
-            url,
-            "",
-            None,
-            error=f"yt-dlp is not installed or could not be imported: {e}",
+        return DownloadResult(False, "", url, "", None, error=f"yt-dlp is not installed or could not be imported: {e}")
+
+    # Attempt strategy: best configured format first, then more permissive fallbacks.
+    format_candidates = _fallback_format_selectors(config)
+    remote_component_candidates: list[list[str] | None] = [
+        ["ejs:github", "ejs:npm"],  # default (most flexible)
+        ["ejs:github"],             # matches common manual fix
+        None,                       # let yt-dlp defaults apply (older behavior)
+    ]
+
+    attempts: list[tuple[str, list[str] | None]] = []
+    seen_attempts: set[tuple[str, tuple[str, ...] | None]] = set()
+    for fmt in format_candidates:
+        for rc in remote_component_candidates:
+            key = (fmt, tuple(rc) if rc is not None else None)
+            if key in seen_attempts:
+                continue
+            seen_attempts.add(key)
+            attempts.append((fmt, rc))
+    # Limit attempts to keep it responsive.
+    attempts = attempts[:8]
+
+    last_exc: Exception | None = None
+    used_fallback = False
+
+    for idx, (fmt, remote_components) in enumerate(attempts, start=1):
+        ydl_opts = _build_ydl_options(config, emit, format_selector=fmt, remote_components=remote_components)
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if info is None:
+                    raise DownloadError("No video information was returned.")
+                result = _extract_result_from_info(info, url, config)
+                if used_fallback and result.success:
+                    # keep message simple; result is success
+                    pass
+                emit(DownloadProgress(status="finished", title=result.title, percent=100.0, filename=result.file_path, message="Download complete."))
+                return result
+        except DownloadError as e:
+            last_exc = e
+            # Do not retry explicit local validation errors.
+            if "please enter a video url" in e.message.lower():
+                break
+            break
+        except Exception as e:
+            last_exc = e
+            msg = str(e).lower()
+            # If remote_components option isn't supported by this yt-dlp build, retry without it next.
+            unsupported_rc = "remote_components" in msg and ("unexpected" in msg or "unknown" in msg or "not supported" in msg)
+            format_problem = _is_format_unavailable_error(e)
+            retryable = format_problem or _should_retry_with_alt_extractor_args(e) or unsupported_rc
+            if idx < len(attempts) and retryable:
+                used_fallback = True
+                emit(DownloadProgress(status="starting", url=url, message="Retrying with a more compatible download mode..."))
+                continue
+            break
+
+    if isinstance(last_exc, DownloadError):
+        emit(DownloadProgress(status="error", message=last_exc.message))
+        return DownloadResult(False, "", url, "", None, error=last_exc.message, auth_related=last_exc.auth_related)
+
+    friendly = humanize_yt_dlp_error(last_exc or Exception("Download failed."))
+    if not check_ffmpeg_available() and ("ffmpeg" in friendly.original.lower() or "postprocess" in friendly.original.lower() or "merge" in friendly.original.lower()):
+        friendly = DownloadError(
+            "FFmpeg is required to merge or post-process this download. Install ffmpeg and try again.",
+            auth_related=friendly.auth_related,
+            original=friendly.original,
         )
-
-    ydl_opts = _build_ydl_options(config, emit)
-
-    # If merge/embed likely needed, warn early with clearer message when ffmpeg missing.
-    needs_ffmpeg = True  # safest default because merges are common
-    if needs_ffmpeg and not check_ffmpeg_available():
-        # Don't block all downloads; yt-dlp may still succeed for pre-merged formats.
-        # But give a clear error only if it fails later. We just note it here.
-        pass
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if info is None:
-                raise DownloadError("No video information was returned.")
-            # Handle playlists (when enabled) by taking first entry for summary.
-            title = str(info.get("title") or "Video")
-            file_path = ""
-            file_size: int | None = None
-
-            if "requested_downloads" in info and info["requested_downloads"]:
-                rd = info["requested_downloads"][0]
-                file_path = str(rd.get("filepath") or rd.get("filename") or "")
-                file_size = rd.get("filesize") or rd.get("filesize_approx")
-            else:
-                # For playlists, ydl.prepare_filename may not be meaningful; use download dir.
-                if info.get("entries"):
-                    entries = [e for e in info.get("entries", []) if e]
-                    if entries:
-                        first = entries[0]
-                        title = str(info.get("title") or first.get("title") or "Playlist")
-                        # Try to compute a path from first entry
-                        try:
-                            file_path = ydl.prepare_filename(first)
-                        except Exception:
-                            file_path = str(Path(str(config.settings.get("download_dir"))).expanduser())
-                    else:
-                        file_path = str(Path(str(config.settings.get("download_dir"))).expanduser())
-                else:
-                    try:
-                        file_path = ydl.prepare_filename(info)
-                    except Exception:
-                        file_path = str(Path(str(config.settings.get("download_dir"))).expanduser())
-
-            if file_path:
-                p = Path(file_path)
-                if p.exists() and p.is_file():
-                    file_size = p.stat().st_size
-                elif p.exists() and p.is_dir():
-                    # playlist case
-                    file_size = None
-
-            result = DownloadResult(
-                success=True,
-                title=title,
-                url=url,
-                file_path=file_path,
-                file_size=int(file_size) if isinstance(file_size, (int, float)) and file_size else None,
-                info={k: info.get(k) for k in ("id", "webpage_url", "uploader", "duration", "resolution") if k in info},
-            )
-            emit(DownloadProgress(status="finished", title=title, percent=100.0, filename=file_path, message="Download complete."))
-            return result
-    except DownloadError as e:
-        emit(DownloadProgress(status="error", message=e.message))
-        return DownloadResult(False, "", url, "", None, error=e.message, auth_related=e.auth_related)
-    except Exception as e:
-        friendly = humanize_yt_dlp_error(e)
-        # Add a hint when ffmpeg missing and message smells like postprocessing/merge.
-        if not check_ffmpeg_available() and ("ffmpeg" in friendly.original.lower() or "postprocess" in friendly.original.lower() or "merge" in friendly.original.lower()):
-            friendly = DownloadError(
-                "FFmpeg is required to merge or post-process this download. Install ffmpeg and try again.",
-                auth_related=friendly.auth_related,
-                original=friendly.original,
-            )
-        emit(DownloadProgress(status="error", message=friendly.message))
-        return DownloadResult(False, "", url, "", None, error=friendly.message, auth_related=friendly.auth_related)
+    emit(DownloadProgress(status="error", message=friendly.message))
+    return DownloadResult(False, "", url, "", None, error=friendly.message, auth_related=friendly.auth_related)

@@ -169,6 +169,14 @@ def cmd_download(args: argparse.Namespace) -> int:
         _eprint("  2. Configure cookies:    vfetch setup")
         _eprint("  3. Manual cookie import: vfetch auth import /path/to/cookies.txt")
         _eprint("  4. Cookie help:          vfetch help cookies")
+    else:
+        low = (result.error or "").lower()
+        if "format" in low or "ejs" in low or "js challenge" in low:
+            _eprint("")
+            _eprint("What to try:")
+            _eprint("  1. Update yt-dlp:  ./.venv/bin/pip install -U yt-dlp")
+            _eprint("  2. Install Node.js (for YouTube JS challenges): sudo pacman -S nodejs")
+            _eprint("  3. Retry the URL with vfetch")
     return 1
 
 
