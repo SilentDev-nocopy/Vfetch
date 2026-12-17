@@ -12,7 +12,7 @@ from videofetch.core.authentication import get_auth_status
 from videofetch.core.browser_detection import detect_installed_browsers
 from videofetch.core.config_manager import AppConfig, ConfigManager
 from videofetch.core.cookie_manager import CookieManager
-from videofetch.core.downloader import DownloadProgress, download_video
+from videofetch.core.downloader import DownloadProgress, check_authentication, download_video
 from videofetch.core.history import HistoryEntry, HistoryManager
 
 
@@ -67,6 +67,39 @@ def _format_eta(seconds: int | None) -> str:
     return f"{s:d}s"
 
 
+def _format_age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s ago"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m ago"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 48:
+        return f"{hours}h {minutes}m ago"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours}h ago"
+
+
+def _cookie_file_info(config: AppConfig) -> str:
+    method = str(config.auth.get("method", "none"))
+    if method != "file":
+        return ""
+    raw = str(config.auth.get("cookies_path", "") or "")
+    if not raw:
+        return "cookies file: (not set)"
+    path = Path(raw).expanduser()
+    if not path.exists():
+        return f"cookies file: {path} (missing)"
+    try:
+        mtime = path.stat().st_mtime
+        import time
+        age = _format_age(time.time() - mtime)
+        return f"cookies file: {path} (updated {age})"
+    except Exception:
+        return f"cookies file: {path}"
+
+
 def _print_progress(progress: DownloadProgress) -> None:
     if progress.status == "downloading":
         total = _format_bytes(progress.total_bytes)
@@ -113,12 +146,47 @@ def _apply_download_overrides(cfg: AppConfig, args: argparse.Namespace) -> AppCo
         cfg.settings["download_playlist"] = True
     if getattr(args, "no_playlist", None) is True:
         cfg.settings["download_playlist"] = False
+    cookies_override = getattr(args, "cookies", None)
+    if cookies_override:
+        cpath = Path(str(cookies_override)).expanduser()
+        cfg.auth = {"method": "file", "browser": "", "profile": "", "cookies_path": str(cpath)}
     return cfg
 
 
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
+
+
+def _read_url_list_file(path_str: str) -> list[str]:
+    path = Path(path_str).expanduser()
+    if not path.exists() or not path.is_file():
+        raise CLIError(f"URL list file not found: {path}")
+    urls: list[str] = []
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        urls.append(line)
+    return urls
+
+
+def _collect_download_urls(args: argparse.Namespace) -> list[str]:
+    urls: list[str] = []
+    for item in getattr(args, "urls", []) or []:
+        if item:
+            urls.append(str(item).strip())
+    batch_file = getattr(args, "batch_file", None)
+    if batch_file:
+        urls.extend(_read_url_list_file(str(batch_file)))
+    # Deduplicate exact duplicates while preserving order.
+    seen: set[str] = set()
+    out: list[str] = []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
 
 
 def cmd_download(args: argparse.Namespace) -> int:
@@ -130,54 +198,100 @@ def cmd_download(args: argparse.Namespace) -> int:
     status = get_auth_status(cfg)
     _eprint(f"{APP_NAME} v{APP_VERSION}")
     _eprint(f"Auth: {status.summary}")
+    cookie_info = _cookie_file_info(cfg)
+    if cookie_info:
+        _eprint(cookie_info.capitalize())
     _eprint(f"Save to: {cfg.download_dir.resolve()}")
     if not status.configured:
         _warn("No authentication configured. Some videos may require cookies.")
         _eprint("Tip: run `vfetch setup` to configure cookies once.")
 
-    url = (args.url or "").strip()
-    if not url:
+    urls = _collect_download_urls(args)
+    if not urls:
         raise CLIError("URL is required. Example: vfetch \"https://www.youtube.com/watch?v=...\"")
-    if not (url.startswith("http://") or url.startswith("https://")):
-        raise CLIError("URL must start with http:// or https://")
 
-    result = download_video(url, cfg, progress_callback=_print_progress)
+    # Fast preflight auth check for batch downloads to avoid wasting time on every URL.
+    if len(urls) > 1 and status.configured:
+        _eprint("Checking authentication before batch download...")
+        pre = check_authentication(urls[0], cfg)
+        if pre.ok:
+            _eprint("Auth check: OK")
+        elif pre.auth_related:
+            _err(f"Auth check failed: {pre.message}")
+            _eprint("Fix cookies first, then retry the batch:")
+            _eprint("  1. vfetch auth import /path/to/cookies.txt")
+            _eprint("  2. vfetch auth check " + urls[0])
+            return 1
+        else:
+            _warn(f"Auth precheck could not confirm access: {pre.message}")
+            _eprint("Continuing with downloads...")
 
-    hm.add_entry(
-        HistoryEntry.create(
-            title=result.title or "Unknown",
-            url=result.url,
-            download_path=result.file_path or str(cfg.download_dir),
-            file_size=result.file_size,
-            status="success" if result.success else "failed",
-            error=result.error or "",
+    ok_count = 0
+    fail_count = 0
+    for idx, url in enumerate(urls, start=1):
+        if not (url.startswith("http://") or url.startswith("https://")):
+            _err(f"URL must start with http:// or https://: {url}")
+            fail_count += 1
+            continue
+        if len(urls) > 1:
+            _eprint("")
+            _eprint(f"[{idx}/{len(urls)}] {url}")
+
+        result = download_video(url, cfg, progress_callback=_print_progress)
+
+        hm.add_entry(
+            HistoryEntry.create(
+                title=result.title or "Unknown",
+                url=result.url,
+                download_path=result.file_path or str(cfg.download_dir),
+                file_size=result.file_size,
+                status="success" if result.success else "failed",
+                error=result.error or "",
+            )
         )
-    )
 
-    if result.success:
-        _ok(f"Title: {result.title}")
-        _ok(f"Saved to: {result.file_path}")
-        if result.file_size:
-            _ok(f"Size: {_format_bytes(result.file_size)}")
-        return 0
+        if result.success:
+            ok_count += 1
+            _ok(f"Title: {result.title}")
+            _ok(f"Saved to: {result.file_path}")
+            if result.file_size:
+                _ok(f"Size: {_format_bytes(result.file_size)}")
+            continue
 
-    _err(result.error)
-    if result.auth_related:
-        _eprint("")
-        _eprint("What to try:")
-        _eprint("  1. Update yt-dlp:        ./.venv/bin/pip install -U yt-dlp   (or: pip install -U yt-dlp)")
-        _eprint("  2. Configure cookies:    vfetch setup")
-        _eprint("  3. Manual cookie import: vfetch auth import /path/to/cookies.txt")
-        _eprint("  4. Cookie help:          vfetch help cookies")
-    else:
-        low = (result.error or "").lower()
-        if "format" in low or "ejs" in low or "js challenge" in low:
+        fail_count += 1
+        _err(result.error)
+        if result.auth_related:
             _eprint("")
             _eprint("What to try:")
-            _eprint("  1. Update yt-dlp:  ./.venv/bin/pip install -U yt-dlp")
-            _eprint("  2. Install Node.js (for YouTube JS challenges): sudo pacman -S nodejs")
-            _eprint("  3. Retry the URL with vfetch")
-    return 1
+            low = (result.error or "").lower()
+            if "decrypt" in low or "keyring" in low:
+                _eprint("  1. Import cookies.txt:   vfetch auth import /path/to/cookies.txt")
+                _eprint("  2. Check auth:           vfetch auth check <url>")
+                _eprint("  3. Cookie help:          vfetch help cookies")
+            elif "not a bot" in low or "expired" in low:
+                _eprint("  1. Export fresh cookies.txt from your logged-in browser")
+                _eprint("  2. Import it:            vfetch auth import /path/to/cookies.txt")
+                _eprint("  3. Check auth:           vfetch auth check <url>")
+                _eprint("  4. Cookie help:          vfetch help cookies")
+            else:
+                _eprint("  1. Check auth:           vfetch auth check <url>")
+                _eprint("  2. Re-import cookies:    vfetch auth import /path/to/cookies.txt")
+                _eprint("  3. Update yt-dlp:        ./.venv/bin/pip install -U yt-dlp   (or: pip install -U yt-dlp)")
+                _eprint("  4. Cookie help:          vfetch help cookies")
+        else:
+            low = (result.error or "").lower()
+            if "format" in low or "ejs" in low or "js challenge" in low:
+                _eprint("")
+                _eprint("What to try:")
+                _eprint("  1. Update yt-dlp:  ./.venv/bin/pip install -U yt-dlp")
+                _eprint("  2. Install Node.js (for YouTube JS challenges): sudo pacman -S nodejs")
+                _eprint("  3. Retry the URL with vfetch")
+
+    if len(urls) > 1:
+        _eprint("")
+        _eprint(f"Summary: {ok_count} succeeded, {fail_count} failed, {len(urls)} total")
+
+    return 0 if fail_count == 0 else 1
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -191,6 +305,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"ffmpeg: {ffmpeg or 'not found'}")
     print(f"Auth: {auth.summary}")
     print(f"  {auth.detail}")
+    cookie_info = _cookie_file_info(cfg)
+    if cookie_info:
+        print(f"  {cookie_info}")
     print(f"Download dir: {cfg.download_dir.resolve()} (setting: {cfg.settings.get('download_dir', '.')})")
     print(f"Format: {cfg.settings.get('preferred_format', 'mp4')}")
     print(f"Max resolution: {cfg.settings.get('max_resolution', 'best')}")
@@ -362,6 +479,41 @@ def cmd_auth_import(args: argparse.Namespace) -> int:
     return _import_cookies_file(cfg_mgr, cfg, args.file)
 
 
+def cmd_auth_check(args: argparse.Namespace) -> int:
+    cfg_mgr = ConfigManager()
+    cfg = cfg_mgr.load()
+    status = get_auth_status(cfg)
+    _eprint(f"Auth: {status.summary}")
+    cookie_info = _cookie_file_info(cfg)
+    if cookie_info:
+        _eprint(cookie_info)
+
+    url = (args.url or "").strip()
+    if not url:
+        raise CLIError("URL is required. Example: vfetch auth check https://www.youtube.com/watch?v=...")
+
+    _eprint(f"Checking authentication with: {url}")
+    res = check_authentication(url, cfg)
+    if res.ok:
+        _ok(res.message)
+        return 0
+
+    _err(res.message)
+    if res.auth_related:
+        low = (res.message + " " + res.detail).lower()
+        _eprint("")
+        _eprint("What to try:")
+        if "decrypt" in low or "keyring" in low or "could not be decrypted" in low:
+            _eprint("  1. Import cookies.txt instead: vfetch auth import /path/to/cookies.txt")
+            _eprint("  2. Then recheck:               vfetch auth check <url>")
+        else:
+            _eprint("  1. Export fresh cookies.txt from your logged-in browser")
+            _eprint("  2. Import it:                  vfetch auth import /path/to/cookies.txt")
+            _eprint("  3. Recheck:                    vfetch auth check <url>")
+        _eprint("  Help: vfetch help cookies")
+    return 1
+
+
 def cmd_auth_clear(args: argparse.Namespace) -> int:
     cfg_mgr = ConfigManager()
     cfg = cfg_mgr.load()
@@ -462,28 +614,36 @@ Some videos require authentication (age-restricted, members-only, bot checks).
 EASIEST WAY
   vfetch setup
 
-MANUAL: Browser cookie extraction (recommended)
+MANUAL: Browser cookie extraction
   1. List detected browsers:
        vfetch auth browsers
   2. Save your browser/profile:
        vfetch auth browser brave Default
-  3. Download as usual:
+  3. Test it:
+       vfetch auth check "https://www.youtube.com/watch?v=..."
+  4. Download as usual:
        vfetch "https://..."
 
-This uses yt-dlp's built-in cookies-from-browser mechanism. No custom cookie decryption.
+This uses yt-dlp's built-in cookies-from-browser mechanism (no custom decryption).
 
-MANUAL: Import cookies.txt (Netscape format)
+MANUAL: Import cookies.txt (Netscape format) - BEST FALLBACK
   1. Install a browser extension like "Get cookies.txt LOCALLY".
   2. Log into the target site in your browser.
   3. Export cookies in Netscape cookies.txt format.
   4. Import the file:
        vfetch auth import /path/to/cookies.txt
+  5. Verify:
+       vfetch auth check "https://www.youtube.com/watch?v=..."
 
 Tips
   - Brave/Chrome/Chromium/Vivaldi/Edge profiles are usually Default, Profile 1, etc.
-  - Firefox profile names can differ; if auto extraction fails, use cookies.txt import.
+  - On Linux, Brave/Chromium cookie extraction may fail with decrypt/keyring errors.
+    If that happens, use cookies.txt import (most reliable).
+  - If you see "Sign in to confirm you're not a bot", your cookies are stale/blocked.
+    Export fresh cookies.txt from a logged-in browser and import again.
   - If extraction fails due to locked DB, close the browser and retry.
-  - If auth fails after working before, cookies may have expired. Re-login and rerun setup.
+  - One-off test without changing saved config:
+       vfetch --cookies /path/to/cookies.txt "https://..."
 
 Security warning
   Cookies may grant access to your authenticated accounts.
@@ -502,6 +662,7 @@ def _add_download_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--thumbnail", action="store_true", help="Embed thumbnail (requires ffmpeg)")
     parser.add_argument("--playlist", action="store_true", help="Allow playlist download for playlist URLs")
     parser.add_argument("--no-playlist", action="store_true", help="Force single-video download")
+    parser.add_argument("--cookies", help="Use a specific cookies.txt file for this command only")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -511,6 +672,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  vfetch \"https://www.youtube.com/watch?v=...\"\n"
+            "  vfetch dl URL1 URL2 URL3\n"
             "  vfetch setup\n"
             "  vfetch auth browser brave Default\n"
             "  vfetch config set --download-dir ~/Videos/VideoFetch\n"
@@ -522,8 +684,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     # download (explicit)
-    p_dl = sub.add_parser("download", help="Download a video URL", aliases=["dl"])
-    p_dl.add_argument("url", help="Video URL")
+    p_dl = sub.add_parser("download", help="Download one or more video URLs", aliases=["dl"])
+    p_dl.add_argument("urls", nargs="+", help="Video URL(s)")
+    p_dl.add_argument("-i", "--batch-file", help="Text file with one URL per line (# comments allowed)")
     _add_download_options(p_dl)
     p_dl.set_defaults(func=cmd_download)
 
@@ -566,6 +729,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth_import = auth_sub.add_parser("import", help="Import a Netscape cookies.txt file", aliases=["import-cookies"])
     p_auth_import.add_argument("file", help="Path to cookies.txt")
     p_auth_import.set_defaults(func=cmd_auth_import)
+
+    p_auth_check = auth_sub.add_parser("check", help="Quickly verify cookies/auth work for a URL")
+    p_auth_check.add_argument("url", help="Video URL to test (no download)")
+    p_auth_check.set_defaults(func=cmd_auth_check)
 
     p_auth_clear = auth_sub.add_parser("clear", help="Clear saved authentication")
     p_auth_clear.set_defaults(func=cmd_auth_clear)
@@ -617,7 +784,7 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     if len(out) >= 2 and out[0] == "auth" and out[1] in {"use", "set"}:
         out[1] = "browser"
 
-    # Convenience: `vfetch <url>` => download
+    # Convenience: `vfetch <url> [url2 ...]` => download
     if out and not out[0].startswith("-") and out[0] not in known_commands:
         out = ["download", *out]
     return out

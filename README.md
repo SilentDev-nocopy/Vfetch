@@ -104,6 +104,7 @@ Check/clear auth:
 ```bash
 vfetch auth
 vfetch auth show
+vfetch auth check "https://www.youtube.com/watch?v=..."
 vfetch auth clear
 ```
 

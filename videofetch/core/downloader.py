@@ -76,10 +76,33 @@ def _is_auth_error(message: str) -> bool:
     return False
 
 
+def _is_browser_cookie_decrypt_error(message: str) -> bool:
+    m = message.lower()
+    patterns = [
+        "cannot decrypt",
+        "no key found",
+        "failed to decrypt",
+        "could not decrypt",
+        "secretstorage",
+        "keyring",
+        "dpapi",
+    ]
+    return ("cookie" in m or "cookiesfrombrowser" in m or "browser" in m) and any(p in m for p in patterns)
+
+
 def humanize_yt_dlp_error(exc: Exception) -> DownloadError:
     """Convert yt-dlp exceptions into friendly messages."""
     raw = str(exc).strip() or exc.__class__.__name__
     low = raw.lower()
+
+    if _is_browser_cookie_decrypt_error(raw):
+        return DownloadError(
+            "Browser cookie extraction failed because cookies could not be decrypted on this system. "
+            "Use a cookies.txt import instead (vfetch auth import /path/to/cookies.txt). "
+            "On Linux, Brave/Chromium cookie decryption often depends on the desktop keyring.",
+            auth_related=True,
+            original=raw,
+        )
 
     if "unsupported url" in low or "no suitable extractor" in low:
         return DownloadError("This URL is not supported by yt-dlp.", original=raw)
@@ -112,6 +135,13 @@ def humanize_yt_dlp_error(exc: Exception) -> DownloadError:
         return DownloadError("The connection timed out. Please try again.", original=raw)
     if "http error 429" in low:
         return DownloadError("The site is rate-limiting requests (HTTP 429). Wait a bit and try again.", original=raw)
+    if "sign in to confirm" in low and "not a bot" in low:
+        return DownloadError(
+            "YouTube asked to sign in to confirm you're not a bot. Your cookies are missing/expired or not usable. "
+            "Export fresh cookies.txt from your logged-in browser and import again.",
+            auth_related=True,
+            original=raw,
+        )
     if "http error 403" in low:
         if _is_auth_error(raw):
             return DownloadError(
@@ -122,8 +152,8 @@ def humanize_yt_dlp_error(exc: Exception) -> DownloadError:
         return DownloadError(
             "Access was denied (HTTP 403). The site may be blocking this request. "
             "Try updating yt-dlp (pip install -U yt-dlp), then retry. "
-            "If it persists, configure browser cookies (vfetch auth setup-browser --browser brave --profile Default) "
-            "or import cookies.txt (vfetch help-cookies).",
+            "If it persists, configure browser cookies (vfetch auth browser brave Default) "
+            "or import cookies.txt (vfetch help cookies).",
             auth_related=True,
             original=raw,
         )
@@ -131,7 +161,7 @@ def humanize_yt_dlp_error(exc: Exception) -> DownloadError:
         return DownloadError("The video was not found (HTTP 404).", original=raw)
     if _is_auth_error(raw):
         return DownloadError(
-            "Authentication failed or cookies appear expired. Refresh your cookies and try again.",
+            "Authentication failed or cookies appear expired. Refresh/export a fresh cookies.txt and try again.",
             auth_related=True,
             original=raw,
         )
@@ -179,8 +209,10 @@ def _fallback_format_selectors(config: AppConfig) -> list[str]:
     selectors = [
         _format_selector(config),
         f"bv*{height_filter}+ba/b{height_filter}",
+        f"bestvideo*{height_filter}+bestaudio/best{height_filter}",
         f"bestvideo{height_filter}+bestaudio/best{height_filter}/best",
-        f"bv*+ba/b",
+        "bv*+ba/b",
+        "bestvideo*+bestaudio/best",
         "best",
     ]
     # Prefer non-mp4-specific options for retries when user asked mp4 but merge/codec blocked.
@@ -202,11 +234,16 @@ def _build_ydl_options(
     *,
     format_selector: str | None = None,
     remote_components: list[str] | None = None,
+    force_merge_mp4: bool | None = None,
 ) -> dict[str, Any]:
     download_dir = Path(str(config.settings.get("download_dir", DEFAULT_SETTINGS["download_dir"]))).expanduser()
     download_dir.mkdir(parents=True, exist_ok=True)
 
     outtmpl = str(download_dir / "%(title).200s [%(id)s].%(ext)s")
+    pref = str(config.settings.get("preferred_format", "mp4"))
+    if force_merge_mp4 is None:
+        # Prefer mp4 when convenient, but don't force container (can block best-quality merges like mp4+webm).
+        force_merge_mp4 = False
     opts: dict[str, Any] = {
         "outtmpl": {"default": outtmpl},
         "format": format_selector or _format_selector(config),
@@ -225,8 +262,8 @@ def _build_ydl_options(
         "fragment_retries": 10,
         "socket_timeout": 30,
         "concurrent_fragment_downloads": int(config.settings.get("concurrent_fragments", 1) or 1),
-        "merge_output_format": "mp4" if str(config.settings.get("preferred_format", "mp4")) == "mp4" else None,
-        "final_ext": "mp4" if str(config.settings.get("preferred_format", "mp4")) == "mp4" else None,
+        # Only force mp4 container when explicitly requested by fallback strategy.
+        "merge_output_format": "mp4" if (force_merge_mp4 and pref == "mp4") else None,
     }
 
     # Subtitles / thumbnail options
@@ -264,10 +301,33 @@ def _build_ydl_options(
         # Default: enable both common EJS component sources. yt-dlp will use what it supports.
         opts["remote_components"] = ["ejs:github", "ejs:npm"]
 
-    # Optional: allow users to pin JS runtimes via env (e.g. VFETCH_JS_RUNTIMES="node:/usr/bin/node")
-    js_runtimes = os.environ.get("VFETCH_JS_RUNTIMES", "").strip()
-    if js_runtimes:
-        opts["js_runtimes"] = [p.strip() for p in js_runtimes.split(",") if p.strip()]
+    # JS runtime is required for YouTube EJS challenges on many videos.
+    # Allow explicit override via env: VFETCH_JS_RUNTIMES="node:/usr/bin/node,deno"
+    js_runtimes_env = os.environ.get("VFETCH_JS_RUNTIMES", "").strip()
+    if js_runtimes_env:
+        runtimes: dict[str, dict[str, str]] = {}
+        for item in js_runtimes_env.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if ":" in item:
+                name, path = item.split(":", 1)
+                name = name.strip()
+                path = path.strip()
+                if name:
+                    runtimes[name] = {"path": path} if path else {}
+            else:
+                runtimes[item] = {}
+        if runtimes:
+            opts["js_runtimes"] = runtimes
+    else:
+        detected: dict[str, dict[str, str]] = {}
+        for name in ("node", "nodejs", "deno", "bun", "qjs"):
+            path = shutil.which(name)
+            if path:
+                detected[name] = {"path": path}
+        if detected:
+            opts["js_runtimes"] = detected
 
     # Remove None values (yt-dlp dislikes some None options)
     return {k: v for k, v in opts.items() if v is not None}
@@ -326,6 +386,54 @@ def _dispatch_postprocessor_hook(data: dict[str, Any], callback: ProgressCallbac
 
 def check_ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None or shutil.which("ffmpeg4") is not None
+
+
+@dataclass
+class AuthCheckResult:
+    ok: bool
+    message: str
+    auth_related: bool = False
+    detail: str = ""
+
+
+def check_authentication(url: str, config: AppConfig) -> AuthCheckResult:
+    """Quickly validate cookies/auth against a URL without downloading media."""
+    url = (url or "").strip()
+    if not url:
+        return AuthCheckResult(False, "URL is required for auth check.")
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return AuthCheckResult(False, "URL must start with http:// or https://")
+
+    try:
+        import yt_dlp  # type: ignore
+    except Exception as e:
+        return AuthCheckResult(False, f"yt-dlp is not installed or could not be imported: {e}")
+
+    opts = _build_ydl_options(config, lambda _: None, format_selector="best", remote_components=["ejs:github", "ejs:npm"], force_merge_mp4=False)
+    opts.update({
+        "skip_download": True,
+        "simulate": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "extract_flat": False,
+    })
+
+    # Use the same runtime/cookie settings as downloads, but avoid format selection failures.
+    # 'best' is a weak selector for this probe; if extract_info returns, auth/cookies were usable.
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        title = ""
+        if isinstance(info, dict):
+            title = str(info.get("title") or "")
+        msg = "Cookie/auth check passed."
+        if title:
+            msg += f" Video accessible: {title}"
+        return AuthCheckResult(True, msg)
+    except Exception as e:
+        friendly = humanize_yt_dlp_error(e)
+        return AuthCheckResult(False, friendly.message, auth_related=friendly.auth_related, detail=friendly.original)
 
 
 def _is_format_unavailable_error(exc: Exception) -> bool:
@@ -430,24 +538,39 @@ def download_video(
         ["ejs:github"],             # matches common manual fix
         None,                       # let yt-dlp defaults apply (older behavior)
     ]
+    # For mp4 preference, try no forced container first (more reliable across codec mixes),
+    # then retry with forced mp4 merge as a compatibility fallback.
+    pref = str(config.settings.get("preferred_format", "mp4"))
+    merge_candidates = [False, True] if pref == "mp4" else [False]
 
-    attempts: list[tuple[str, list[str] | None]] = []
-    seen_attempts: set[tuple[str, tuple[str, ...] | None]] = set()
-    for fmt in format_candidates:
-        for rc in remote_component_candidates:
-            key = (fmt, tuple(rc) if rc is not None else None)
-            if key in seen_attempts:
-                continue
-            seen_attempts.add(key)
-            attempts.append((fmt, rc))
-    # Limit attempts to keep it responsive.
-    attempts = attempts[:8]
+    attempts: list[tuple[str, list[str] | None, bool]] = []
+    seen_attempts: set[tuple[str, tuple[str, ...] | None, bool]] = set()
+    for force_merge_mp4 in merge_candidates:
+        for fmt in format_candidates:
+            for rc in remote_component_candidates:
+                key = (fmt, tuple(rc) if rc is not None else None, force_merge_mp4)
+                if key in seen_attempts:
+                    continue
+                seen_attempts.add(key)
+                attempts.append((fmt, rc, force_merge_mp4))
+
+    # Keep attempts bounded but preserve both merge modes when possible.
+    if len(attempts) > 12:
+        preferred = [a for a in attempts if a[2] is False][:8]
+        secondary = [a for a in attempts if a[2] is True][:4]
+        attempts = (preferred + secondary)[:12]
 
     last_exc: Exception | None = None
     used_fallback = False
 
-    for idx, (fmt, remote_components) in enumerate(attempts, start=1):
-        ydl_opts = _build_ydl_options(config, emit, format_selector=fmt, remote_components=remote_components)
+    for idx, (fmt, remote_components, force_merge_mp4) in enumerate(attempts, start=1):
+        ydl_opts = _build_ydl_options(
+            config,
+            emit,
+            format_selector=fmt,
+            remote_components=remote_components,
+            force_merge_mp4=force_merge_mp4,
+        )
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=True)
