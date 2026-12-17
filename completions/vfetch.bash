@@ -38,8 +38,11 @@ _vfetch_completions() {
                 -r|--resolution)
                     COMPREPLY=( $(compgen -W "${resolutions}" -- "$cur") )
                     ;;
+                --cookies|-i|--batch-file)
+                    COMPREPLY=( $(compgen -f -- "$cur") )
+                    ;;
                 *)
-                    COMPREPLY=( $(compgen -W "-o --output-dir -f --format -r --resolution --subs --thumbnail --playlist --no-playlist -h --help" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "-o --output-dir -f --format -r --resolution --subs --thumbnail --playlist --no-playlist --cookies -i --batch-file -h --help" -- "$cur") )
                     ;;
             esac
             ;;
@@ -64,7 +67,7 @@ _vfetch_completions() {
             ;;
         auth)
             if [[ $cword -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "show browsers list browser use use-browser setup-browser import import-cookies clear -h --help" -- "$cur") )
+                COMPREPLY=( $(compgen -W "show browsers list browser use use-browser setup-browser import import-cookies check clear -h --help" -- "$cur") )
                 return
             fi
             local sub="${words[2]}"
@@ -80,6 +83,9 @@ _vfetch_completions() {
                     ;;
                 import|import-cookies)
                     COMPREPLY=( $(compgen -f -- "$cur") )
+                    ;;
+                check)
+                    COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
                     ;;
                 *)
                     COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
